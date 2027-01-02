@@ -1100,7 +1100,7 @@
       if (![20, 50, 100, 0].includes(Number(s.fukushuuTarget))) { s.fukushuuTarget = 20; repairs++; }
       if (![20, 50, 100, 0].includes(Number(s.cfcTarget))) { s.cfcTarget = 20; repairs++; }
       s.fukushuuBabIdx = clamp(Math.floor(Number(s.fukushuuBabIdx) || 0), 0, BABS.length - 1);
-      if (s.cfcScope !== 'ALL' && !(Number(s.cfcScope) >= 0 && Number(s.cfcScope) < BABS.length)) { s.cfcScope = 'ALL'; repairs++; }
+      if (s.cfcScope !== 'ALL' && !(/^\d+$/.test(String(s.cfcScope)) && Number(s.cfcScope) >= 0 && Number(s.cfcScope) < BABS.length)) { s.cfcScope = 'ALL'; repairs++; }
       settings = s;
 
       // Repair stats
@@ -1119,11 +1119,42 @@
         repairs++;
       }
 
-      // Repair paused snapshot
+      // Repair paused snapshot (including WORD_MAP integrity for queue, activePool, completedIds, currentItem)
       if (pausedSnapshot && typeof pausedSnapshot === 'object') {
         if (!pausedSnapshot.mode || !Array.isArray(pausedSnapshot.queue)) {
           pausedSnapshot = null;
           repairs++;
+        } else {
+          const origQueueLen = pausedSnapshot.queue.length;
+          pausedSnapshot.queue = pausedSnapshot.queue.filter(id => !!WORD_MAP[id]);
+          if (pausedSnapshot.queue.length !== origQueueLen) repairs++;
+
+          if (Array.isArray(pausedSnapshot.activePool)) {
+            const origPoolLen = pausedSnapshot.activePool.length;
+            pausedSnapshot.activePool = pausedSnapshot.activePool.filter(x => x && typeof x === 'object' && !!WORD_MAP[x.wordId]);
+            if (pausedSnapshot.activePool.length !== origPoolLen) repairs++;
+          } else {
+            pausedSnapshot.activePool = [];
+          }
+
+          if (Array.isArray(pausedSnapshot.completedIds)) {
+            const origCompLen = pausedSnapshot.completedIds.length;
+            pausedSnapshot.completedIds = pausedSnapshot.completedIds.filter(id => !!WORD_MAP[id]);
+            if (pausedSnapshot.completedIds.length !== origCompLen) repairs++;
+          } else {
+            pausedSnapshot.completedIds = [];
+          }
+
+          if (pausedSnapshot.currentItem && (!pausedSnapshot.currentItem.wordId || !WORD_MAP[pausedSnapshot.currentItem.wordId])) {
+            pausedSnapshot.currentItem = null;
+            repairs++;
+          }
+
+          pausedSnapshot.cursor = clamp(Math.floor(Number(pausedSnapshot.cursor) || 0), 0, pausedSnapshot.queue.length);
+          if (pausedSnapshot.queue.length === 0 && pausedSnapshot.activePool.length === 0) {
+            pausedSnapshot = null;
+            repairs++;
+          }
         }
       } else {
         pausedSnapshot = null;
@@ -1280,10 +1311,13 @@
         const dFactor = Math.max(1.25, 2.7 - (D - 1) * 0.14);
 
         if (isRenshuuIntermediate) {
-          // Stage 0 or Stage 1 in Renshuu builds progress smoothly
+          // Stage 0 or Stage 1 in Renshuu builds progress smoothly without demoting already-mastered words
           const gain = speedTier === 'lancar' ? 28 : (speedTier === 'cukup' ? 22 : 14);
-          rec.score = clamp(Math.max(prevEff, rec.score) + gain, 0, 78);
+          rec.score = prevEff >= 80
+            ? clamp(prevEff, 80, 100)
+            : clamp(prevEff + gain, 0, 78);
           S = Math.max(S, 0.7);
+          rec.stability = Math.round(S * 10) / 10;
           rec.due = now + S * DAY_MS;
         } else {
           if (speedTier === 'lancar') {
@@ -2538,6 +2572,7 @@
         document.getElementById('renshuuStatsMini').textContent = `Tuntas: ${session.completedIds.length}/${session.targetCount}`;
         document.getElementById('renshuuPoolPills').innerHTML = session.activePool.map(act => {
           const w = WORD_MAP[act.wordId];
+          if (!w) return '';
           const isCurr = act.wordId === item.wordId;
           const dots = [0, 1, 2].map(i => (i < act.stage ? '●' : '○')).join('');
           return `<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-jp shrink-0 border ${
@@ -3764,8 +3799,20 @@
         speakJapaneseManual(WORD_MAP[spk.dataset.speakId].hira);
         return;
       }
-      if (e.target.closest('#btnProgPrev') && progPage > 1) { progPage--; renderProgressPage(); return; }
-      if (e.target.closest('#btnProgNext')) { progPage++; renderProgressPage(); return; }
+      if (e.target.closest('#btnProgPrev') && progPage > 1) {
+        progPage--;
+        renderProgressPage();
+        const progTop = document.getElementById('progFilterTabs');
+        if (progTop) progTop.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      if (e.target.closest('#btnProgNext')) {
+        progPage++;
+        renderProgressPage();
+        const progTop = document.getElementById('progFilterTabs');
+        if (progTop) progTop.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
     });
 
     document.getElementById('btnFocusDecay').addEventListener('click', () => {
@@ -3903,21 +3950,33 @@
       reader.onload = () => {
         try {
           const parsed = JSON.parse(reader.result);
-          if (!parsed || typeof parsed !== 'object' || !parsed.progress) {
+          if (!parsed || typeof parsed !== 'object') {
             showToast('Format file backup tidak valid.');
             return;
           }
+          if (parsed.app !== 'ssw_seizou_v1') {
+            showToast('File backup ini bukan untuk SSW Manufaktur — Modul Utama (app tidak cocok).');
+            return;
+          }
+          if (!parsed.progress || typeof parsed.progress !== 'object') {
+            showToast('Format file backup tidak valid.');
+            return;
+          }
+          stopAudio();
+          stopCardTimer();
+          session = null;
+          lastRenderedCardId = 0;
           progress = parsed.progress;
           if (parsed.settings) settings = Object.assign({}, DEFAULT_SETTINGS, parsed.settings);
           if (parsed.stats) stats = parsed.stats;
           if (parsed.rngMemory) rngMemory = parsed.rngMemory;
           if (parsed.pausedSnapshot !== undefined) pausedSnapshot = parsed.pausedSnapshot;
+          else pausedSnapshot = null;
           validateAndRepairState();
           applyTheme();
           saveAll(true);
-          renderHome();
-          updateNavPracticeDot();
           closeSettingsModal();
+          switchView('home');
           showToast('Backup berhasil dipulihkan & divalidasi!');
         } catch (err) {
           showToast('Gagal membaca file JSON backup.');
